@@ -15,6 +15,7 @@ from pydase.data_service.state_manager import (
     load_state,
 )
 from pytest import LogCaptureFixture
+from pytest_mock import MockerFixture
 
 
 class SubService(pydase.DataService):
@@ -205,6 +206,35 @@ def test_save_state(tmp_path: Path) -> None:
     assert file.read_text() == json.dumps(CURRENT_STATE, indent=4)
 
 
+@pytest.mark.parametrize("operation", ["json.dump", "os.fsync", "os.replace"])
+def test_save_state_failure_preserves_previous_state(
+    tmp_path: Path, mocker: MockerFixture, operation: str
+) -> None:
+    file = tmp_path / "state.json"
+    previous = json.dumps(LOAD_STATE)
+    file.write_text(previous)
+    manager = StateManager(service=Service(), filename=file)
+    mocker.patch(operation, side_effect=OSError("save interrupted"))
+
+    with pytest.raises(OSError, match="save interrupted"):
+        manager.save_state()
+
+    assert file.read_text() == previous
+    assert list(tmp_path.iterdir()) == [file]
+
+
+def test_save_state_preserves_file_permissions(tmp_path: Path) -> None:
+    file = tmp_path / "state.json"
+    file.write_text("{}")
+    file.chmod(0o640)
+    mode = file.stat().st_mode
+
+    StateManager(service=Service(), filename=file).save_state()
+
+    assert file.read_text() == json.dumps(CURRENT_STATE, indent=4)
+    assert file.stat().st_mode == mode
+
+
 def test_load_state(tmp_path: Path, caplog: LogCaptureFixture) -> None:
     # Create a StateManager instance with a temporary file
     file = tmp_path / "test_state.json"
@@ -353,6 +383,25 @@ def test_property_load_state(tmp_path: Path) -> None:
     assert service_instance.name == "Some other name"
     assert service_instance.not_loadable_attr == "Not loadable"
     assert not has_load_state_decorator(type(service_instance).property_without_setter)  # type: ignore
+
+
+@pytest.mark.asyncio()
+async def test_autosave_waits_after_failure(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    manager = StateManager(
+        service=Service(), filename=tmp_path / "state.json", autosave_interval=2
+    )
+    save = mocker.patch.object(
+        manager, "save_state", side_effect=[PermissionError, asyncio.CancelledError]
+    )
+    sleep = mocker.patch("asyncio.sleep", side_effect=asyncio.CancelledError)
+
+    with pytest.raises(asyncio.CancelledError):
+        await manager.autosave()
+
+    save.assert_called_once_with()
+    sleep.assert_awaited_once_with(2)
 
 
 @pytest.mark.asyncio()

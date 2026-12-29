@@ -3,6 +3,8 @@ import contextlib
 import json
 import logging
 import os
+import shutil
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -134,9 +136,9 @@ class StateManager:
             try:
                 if self.filename is not None:
                     self.save_state()
-                await asyncio.sleep(self.autosave_interval)
             except Exception as e:
                 logger.exception(e)
+            await asyncio.sleep(self.autosave_interval)
 
     @property
     def cache_value(self) -> dict[str, SerializedObject]:
@@ -144,18 +146,32 @@ class StateManager:
         return cast("dict[str, SerializedObject]", self.cache_manager.cache["value"])
 
     def save_state(self) -> None:
-        """Saves the DataService's current state to a JSON file defined by
-        `self.filename`.
+        """Atomically saves the DataService's current state to `self.filename`.
+
+        The directory containing the state file must be writable.
         """
 
-        if self.filename is not None:
-            with open(self.filename, "w") as f:
-                json.dump(self.cache_value, f, indent=4)
-        else:
+        if self.filename is None:
             logger.debug(
                 "State manager was not initialised with a filename. Skipping "
                 "'save_state'..."
             )
+            return
+
+        # Follow symlinks so that replacing the file preserves the link.
+        path = Path(self.filename).resolve()
+        tmp_file = path.with_name(f".pydase-{uuid.uuid4().hex}.tmp")
+        with contextlib.ExitStack() as cleanup:
+            with tmp_file.open("x") as f:
+                cleanup.callback(tmp_file.unlink, missing_ok=True)
+                if path.exists():
+                    if not os.access(path, os.W_OK):
+                        raise PermissionError(f"Cannot write to state file {path}")
+                    shutil.copymode(path, tmp_file)
+                json.dump(self.cache_value, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_file, path)
 
     def load_state(self) -> None:
         """Loads the DataService's state from a JSON file defined by `self.filename`.
